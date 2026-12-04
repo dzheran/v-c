@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дракон з Lichess Explorer</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f4ef;--fg:#1d1b17;--mut:#5d584d;--ac:#7a2e1d;--bd:#b9b2a2;--card:#fffdf8}
+@media (prefers-color-scheme:dark){:root{--bg:#17150f;--fg:#efeadd;--mut:#b4ad9b;--ac:#e0866a;--bd:#4a4538;--card:#211e16}}
+*{box-sizing:border-box}
+body{margin:0;padding:max(16px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom));background:var(--bg);color:var(--fg);font:17px/1.5 Georgia,"Times New Roman",serif;max-width:640px;margin-inline:auto}
+h1{font-size:1.6rem;line-height:1.2;margin:.2em 0 .4em}
+p{color:var(--mut);margin:.3em 0 1em}
+label{display:block;margin:.9em 0 .2em;font-weight:bold}
+input,select,button{font:inherit;width:100%;padding:12px;border:2px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg)}
+button{background:var(--ac);color:var(--bg);border-color:var(--ac);font-weight:bold;margin-top:12px}
+button:disabled{opacity:.45}
+button.alt{background:transparent;color:var(--fg);border-color:var(--bd)}
+:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+#log{margin-top:14px;padding:12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Дракон: дерево ходів з Lichess Explorer</h1>
+<p>Сторінка обходить позиції Дракона через API Lichess по одному запиту. Спершу йдуть найпопулярніші лінії, тож дерево швидко росте вглиб. Токен лишається тільки в цій вкладці.</p>
+
+<label for="tok">Токен Lichess</label>
+<input id="tok" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+
+<label for="rate">Рейтинг гравців у базі</label>
+<select id="rate">
+<option value="0">усі рейтинги</option>
+<option value="1000">від 1000</option>
+<option value="1200">від 1200</option>
+<option value="1400">від 1400</option>
+<option value="1600" selected>від 1600</option>
+<option value="1800">від 1800</option>
+<option value="2000">від 2000</option>
+<option value="2200">від 2200</option>
+</select>
+
+<label for="depth">Глибина в півходах (30 = 15 ходів)</label>
+<input id="depth" type="number" value="30" inputmode="numeric">
+
+<label for="minn">Мінімум партій для ходу</label>
+<input id="minn" type="number" value="300" inputmode="numeric">
+
+<label for="cap">Максимум запитів за один запуск (приблизно 1 запит на секунду)</label>
+<input id="cap" type="number" value="2500" inputmode="numeric">
+
+<label for="file">Продовжити з наявного dragon.json (необов'язково, тільки файли цього краулера)</label>
+<input id="file" type="file" accept=".json">
+
+<button id="go">Почати</button>
+<button id="stop" class="alt" disabled>Стоп</button>
+<button id="save" class="alt" disabled>Завантажити dragon.json</button>
+
+<div id="log" role="status" aria-live="polite">Встав токен і натисни «Почати».</div>
+
+<script>
+const HOST="https://explorer.lichess.org/lichess";
+const PRE_SAN="e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 g6".split(" ");
+const PRE_UCI="e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6".split(" ");
+const PRE_KEY=PRE_SAN.join(" ");
+const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let stats={},leaves=new Set(),queue=[],rootTotal=0,stopped=false,done=0,cfg={},note="",resumed=false;
+
+async function wait(sec){
+  for(let i=sec;i>0&&!stopped;i--){
+    $("log").textContent="Lichess просить зачекати. Продовження через "+i+" с.\nЗапитів зроблено: "+done;
+    await sleep(1000);
+  }
+}
+
+async function query(uci){
+  const url=HOST+"?variant=standard&speeds=blitz,rapid,classical&ratings="+cfg.ratings+"&moves=20&topGames=0&recentGames=0&play="+uci.join(",");
+  for(let a=0;a<6&&!stopped;a++){
+    let r;
+    try{r=await fetch(url,{headers:{Authorization:"Bearer "+cfg.token}});}
+    catch(e){throw new Error("Запит не дійшов. Перевір інтернет.");}
+    if(r.status===429){await wait(65);continue;}
+    if(r.status===401||r.status===403)throw new Error("Токен не прийнято. Створи новий на lichess.org/account/oauth/token.");
+    if(!r.ok)throw new Error("Lichess відповів помилкою "+r.status+".");
+    return r.json();
+  }
+  return null;
+}
+
+function report(){
+  $("log").textContent="Запитів у цьому запуску: "+done+" з "+cfg.cap+"\nУ черзі: "+queue.length+"\nПозицій у дереві: "+Object.keys(stats).length+"\nПартій у стартовій позиції: "+rootTotal+note;
+}
+
+function rebuild(){
+  queue=[];
+  const up={};up[PRE_KEY]=PRE_UCI;
+  const keys=Object.keys(stats).sort((a,b)=>a.split(" ").length-b.split(" ").length);
+  let withUci=0;
+  for(const k of keys){
+    const base=up[k];if(!base)continue;
+    for(const m in stats[k]){
+      const e=stats[k][m];if(!e[3])continue;
+      withUci++;
+      const ck=k+" "+m;up[ck]=[...base,e[3]];
+      if(ck.split(" ").length<cfg.depth&&!stats[ck]&&!leaves.has(ck))queue.push({san:ck.split(" "),uci:up[ck],n:e[0]});
+    }
+  }
+  return withUci;
+}
+
+async function crawl(){
+  while(queue.length&&!stopped&&done<cfg.cap){
+    let bi=0;
+    for(let i=1;i<queue.length;i++)if(queue[i].n>queue[bi].n)bi=i;
+    const nd=queue.splice(bi,1)[0];
+    const data=await query(nd.uci);
+    if(!data){queue.push(nd);break;}
+    done++;
+    if(nd.san.length===PRE_SAN.length)rootTotal=data.white+data.draws+data.black;
+    const out={};
+    for(const m of data.moves){
+      const n=m.white+m.draws+m.black;
+      if(n<cfg.minn)continue;
+      out[m.san]=[n,m.black,m.draws,m.uci];
+      if(nd.san.length+1<cfg.depth)queue.push({san:[...nd.san,m.san],uci:[...nd.uci,m.uci],n});
+    }
+    const key=nd.san.join(" ");
+    if(Object.keys(out).length)stats[key]=out;else leaves.add(key);
+    report();
+    await sleep(300);
+  }
+}
+
+async function run(){
+  const token=$("tok").value.trim();
+  if(!token){$("log").textContent="Спершу встав токен.";return;}
+  const floor=+$("rate").value;
+  cfg={token,depth:+$("depth").value||30,minn:+$("minn").value||1,cap:+$("cap").value||2500,minElo:floor,
+    ratings:[0,1000,1200,1400,1600,1800,2000,2200,2500].filter(x=>x>=floor).join(",")};
+  done=0;stopped=false;note="";
+  if(resumed){
+    if(rebuild()===0){resumed=false;stats={};leaves=new Set();note="\nУ файлі немає даних для продовження (старий формат). Починаю з нуля.";}
+    else if(!queue.length){$("log").textContent="Усе вже зібрано для цих налаштувань. Можна завантажити файл або знизити поріг партій.";$("save").disabled=false;return;}
+  }
+  if(!resumed){stats={};leaves=new Set();rootTotal=0;queue=[{san:PRE_SAN,uci:PRE_UCI,n:Infinity}];}
+  $("go").disabled=true;$("stop").disabled=false;$("save").disabled=true;
+  try{
+    await crawl();
+    if(stopped)note="\nЗупинено. Файл можна завантажити й продовжити пізніше.";
+    else if(!queue.length)note="\nГотово: дерево повне для цих налаштувань.";
+    else note="\nДосягнуто ліміт запитів. Завантаж файл, а наступного разу продовж з нього.";
+  }catch(e){
+    note="\n"+e.message+"\nЗібране до цього моменту можна завантажити.";
+  }
+  resumed=false;
+  report();
+  $("go").disabled=false;$("stop").disabled=true;
+  $("save").disabled=Object.keys(stats).length===0;
+}
+
+function save(){
+  const data={v:2,source:"lichess-explorer",prefix:PRE_KEY,depth:cfg.depth,minElo:cfg.minElo,games:rootTotal,nodes:stats,leaves:[...leaves]};
+  const blob=new Blob([JSON.stringify(data)],{type:"application/json"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download="dragon.json";
+  document.body.appendChild(a);a.click();a.remove();
+  $("log").textContent+="\nФайл dragon.json створено. Розмір: "+Math.round(blob.size/1024)+" КБ.";
+}
+
+$("file").onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const d=JSON.parse(await f.text());
+    stats=d.nodes||{};leaves=new Set(d.leaves||[]);rootTotal=d.games||0;resumed=true;
+    if(d.minElo!==undefined)$("rate").value=String(d.minElo);
+    if(d.depth)$("depth").value=d.depth;
+    cfg.depth=+$("depth").value;cfg.minElo=+$("rate").value;
+    $("save").disabled=false;
+    $("log").textContent="Файл завантажено: "+Object.keys(stats).length+" позицій. Рейтинг і глибину взято з файлу, щоб дані не змішувались. Встав токен і натисни «Почати», щоб продовжити.";
+  }catch(err){$("log").textContent="Не вдалося прочитати файл.";}
+};
+$("go").onclick=run;
+$("stop").onclick=()=>{stopped=true;};
+$("save").onclick=save;
+</script>
+</body>
+</html>
